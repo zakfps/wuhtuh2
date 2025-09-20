@@ -1,0 +1,185 @@
+#!/bin/bash
+set -e
+
+echo "==> Updating system..."
+sudo pacman -Syu --noconfirm
+
+echo "==> Installing essential packages..."
+sudo pacman -S --noconfirm --needed \
+    base-devel git wget curl nano vim htop fastfetch \
+    xorg xorg-xinit \
+    gwenview spectacle libreoffice-fresh \
+    ufw fail2ban \
+    obs-studio \
+    plasma-wayland-session \
+    konsole dolphin ark okular \
+    firefox vlc \
+    neofetch unzip zip \
+    openssh openvpn dnscrypt-proxy amd-ucode reflector apparmor apparmor-utils
+
+echo "==> Installing yay (AUR helper)..."
+if ! command -v yay &> /dev/null; then
+    cd /tmp
+    git clone https://aur.archlinux.org/yay.git
+    cd yay
+    makepkg -si --noconfirm
+    cd ..
+    rm -rf yay
+fi
+
+echo "==> Installing Brave browser (AUR)..."
+yay -S --noconfirm brave-bin
+
+echo "==> Enabling firewall and fail2ban..."
+sudo systemctl enable --now ufw
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw allow ssh
+sudo systemctl enable --now fail2ban
+
+echo "==> Cloning KDE Plasma dotfiles (community maintained)..."
+cd ~
+if [ ! -d "$HOME/.dotfiles" ]; then
+    git clone https://github.com/addy-dclxvi/kde-plasma-dotfiles.git ~/.dotfiles
+    echo "==> Installing dotfiles..."
+    cd ~/.dotfiles
+    ./install.sh || echo "Manual dotfile setup may be required."
+fi
+
+echo "==> Cleaning up..."
+yay -Yc --noconfirm
+
+# ===============================
+# 🔧 Laptop/System Optimizations
+# ===============================
+
+echo "==> Applying system tweaks for performance & laptop use..."
+echo "vm.swappiness=10" | sudo tee /etc/sysctl.d/99-swappiness.conf
+
+sudo mkdir -p /etc/systemd/journald.conf.d
+echo -e "[Journal]\nSystemMaxUse=200M" | sudo tee /etc/systemd/journald.conf.d/99-journal-size.conf
+
+sudo pacman -S --noconfirm --needed tlp powertop
+sudo systemctl enable --now tlp
+
+sudo systemctl enable fstrim.timer
+
+# ===============================
+# 📶 Wi-Fi Optimizations
+# ===============================
+
+sudo pacman -S --noconfirm --needed iwd wpa_supplicant
+
+sudo mkdir -p /etc/NetworkManager/conf.d
+echo -e "[device]\nwifi.backend=iwd" | sudo tee /etc/NetworkManager/conf.d/wifi_backend.conf
+echo -e "[connection]\nwifi.powersave = 2" | sudo tee /etc/NetworkManager/conf.d/wifi_powersave.conf
+
+echo "net.core.default_qdisc=fq" | sudo tee /etc/sysctl.d/99-wifi.conf
+echo "net.ipv4.tcp_congestion_control=bbr" | sudo tee -a /etc/sysctl.d/99-wifi.conf
+
+# ===============================
+# 🔒 Wi-Fi Security Hardening
+# ===============================
+
+echo -e "[device]\nwifi.scan-rand-mac-address=yes\n[connection]\nwifi.mac-address-randomization=2" \
+  | sudo tee /etc/NetworkManager/conf.d/wifi_mac_randomization.conf
+echo -e "[connection]\nwifi.security=sae" | sudo tee /etc/NetworkManager/conf.d/wifi_wpa3.conf
+echo -e "[wifi]\nscan-ssid=1\n[connection]\nwifi.allowed-auth-alg=open\nwifi.allowed-proto=rsn" \
+  | sudo tee /etc/NetworkManager/conf.d/wifi_security.conf
+
+# ===============================
+# 🌐 DNS Override (Cloudflare)
+# ===============================
+
+echo -e "[main]\ndns=default" | sudo tee /etc/NetworkManager/conf.d/dns.conf
+echo -e "[global-dns-domain-*]\nnameservers=1.1.1.1,1.0.0.1" \
+  | sudo tee /etc/NetworkManager/conf.d/10-dns-cloudflare.conf
+
+sudo systemctl disable --now systemd-resolved || true
+sudo rm -f /etc/resolv.conf
+echo -e "nameserver 1.1.1.1\nnameserver 1.0.0.1" | sudo tee /etc/resolv.conf
+
+# ===============================
+# 🔐 Encrypted DNS (Cloudflare DoH)
+# ===============================
+
+sudo sed -i 's/^server_names = .*/server_names = ["cloudflare", "cloudflare-ipv6"]/' /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+sudo systemctl enable --now dnscrypt-proxy
+sudo rm -f /etc/resolv.conf
+echo -e "nameserver 127.0.0.1" | sudo tee /etc/resolv.conf
+
+# ===============================
+# 🛡️ OpenVPN Configuration (Central USA)
+# ===============================
+
+sudo mkdir -p /etc/openvpn
+cd /etc/openvpn
+sudo curl -o central-usa.ovpn https://raw.githubusercontent.com/OpenVPN/openvpn/master/sample/sample-config-files/client.conf
+sudo sed -i 's/remote my-server-1 1194/remote us-ord.gw.openvpn.com 1194/' central-usa.ovpn
+sudo sed -i 's/proto udp/proto tcp/' central-usa.ovpn
+sudo sed -i 's/;user nobody/user nobody/' central-usa.ovpn
+sudo sed -i 's/;group nobody/group nobody/' central-usa.ovpn
+sudo sed -i 's/;comp-lzo/comp-lzo/' central-usa.ovpn
+sudo sed -i 's/;persist-key/persist-key/' central-usa.ovpn
+sudo sed -i 's/;persist-tun/persist-tun/' central-usa.ovpn
+sudo systemctl enable --now openvpn-client@central-usa
+
+# ===============================
+# 🔒 Security & System Enhancements
+# ===============================
+
+sudo systemctl enable --now apparmor
+
+sudo ufw enable
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw allow ssh
+sudo ufw allow 1194/tcp
+sudo ufw reload
+
+# ===============================
+# 🔄 Auto Updates (Pacman + AUR)
+# ===============================
+
+echo "==> Setting up automated system updates..."
+
+# Pacman auto-update script
+AUTO_UPDATE_SCRIPT="/usr/local/bin/auto-update.sh"
+sudo tee $AUTO_UPDATE_SCRIPT > /dev/null << 'EOF'
+#!/bin/bash
+pacman -Syu --noconfirm
+yay -Syu --noconfirm
+EOF
+sudo chmod +x $AUTO_UPDATE_SCRIPT
+
+# Run daily via systemd timer
+sudo tee /etc/systemd/system/auto-update.service > /dev/null << EOF
+[Unit]
+Description=Auto update Arch system and AUR packages
+
+[Service]
+Type=oneshot
+ExecStart=$AUTO_UPDATE_SCRIPT
+EOF
+
+sudo tee /etc/systemd/system/auto-update.timer > /dev/null << EOF
+[Unit]
+Description=Daily timer for Arch system auto updates
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+sudo systemctl enable --now auto-update.timer
+
+# ===============================
+# 🔄 Reflector weekly update
+# ===============================
+
+sudo bash -c 'echo "0 3 * * 7 root reflector --latest 20 --sort rate --save /etc/pacman.d/mirrorlist" > /etc/cron.d/reflector'
+
+echo "==> All done! Your system is fully optimized, secure, automatically updated, using OpenVPN and Cloudflare DNS."
